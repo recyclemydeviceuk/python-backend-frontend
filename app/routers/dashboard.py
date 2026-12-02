@@ -4,7 +4,9 @@ from datetime import datetime, timedelta, timezone
 from app.middleware.auth import get_current_admin
 from app.models.order import Order, NOT_TEST_FILTER
 from app.models.device import Device
-from app.services.analytics_service import get_dashboard_stats
+from app.services.analytics_service import (
+    get_dashboard_stats, _since, _status_is, PRICE_EXPR, CREATED_EXPR,
+)
 from app.utils.response import success_response
 from app.utils.logger import logger
 
@@ -50,7 +52,14 @@ async def get_status_breakdown():
         {"$group": {"_id": "$status", "count": {"$sum": 1}}},
         {"$sort": {"count": -1}},
     ]
-    breakdown = await Order.aggregate(pipeline).to_list()
+    from app.routers.orders import _clean_enum_value
+    raw = await Order.aggregate(pipeline).to_list()
+    # 'PAYOUT_READY' and a legacy 'OrderStatus.PAYOUT_READY' are one status.
+    merged: dict = {}
+    for item in raw:
+        key = _clean_enum_value(item["_id"])
+        merged[key] = merged.get(key, 0) + item["count"]
+    breakdown = sorted(({"_id": k, "count": v} for k, v in merged.items()), key=lambda i: -i["count"])
     total = await Order.find(NOT_TEST_FILTER).count()
     result = [
         {
@@ -68,29 +77,31 @@ async def get_revenue_analytics(
     start_date: Optional[str] = None,
     end_date: Optional[str] = None,
 ):
-    match_filter = {**NOT_TEST_FILTER, "status": {"$in": ["COMPLETED", "PAID"]}}
-    all_filter = dict(NOT_TEST_FILTER)
+    paid = _status_is("COMPLETED", "PAID")
+    match_clauses = [NOT_TEST_FILTER, paid]
+    all_clauses = [NOT_TEST_FILTER]
     if start_date or end_date:
-        date_filter = {}
+        rng = {}
         if start_date:
-            date_filter["$gte"] = datetime.fromisoformat(start_date)
+            rng["$gte"] = datetime.fromisoformat(start_date)
         if end_date:
-            date_filter["$lte"] = datetime.fromisoformat(end_date)
-        match_filter["created_at"] = date_filter
-        all_filter["created_at"] = date_filter
+            rng["$lte"] = datetime.fromisoformat(end_date)
+        date_clause = {"$or": [{"created_at": rng}, {"createdAt": rng}]}
+        match_clauses.append(date_clause)
+        all_clauses.append(date_clause)
 
     revenue_pipeline = [
-        {"$match": match_filter},
-        {"$group": {"_id": None, "total": {"$sum": {"$ifNull": ["$final_price", "$offered_price"]}}}},
+        {"$match": {"$and": match_clauses}},
+        {"$group": {"_id": None, "total": {"$sum": PRICE_EXPR}}},
     ]
     avg_pipeline = [
-        {"$match": all_filter},
-        {"$group": {"_id": None, "avg": {"$avg": {"$ifNull": ["$final_price", "$offered_price"]}}}},
+        {"$match": {"$and": all_clauses}},
+        {"$group": {"_id": None, "avg": {"$avg": PRICE_EXPR}}},
     ]
 
     revenue_result = await Order.aggregate(revenue_pipeline).to_list()
     avg_result = await Order.aggregate(avg_pipeline).to_list()
-    paid_count = await Order.find({**NOT_TEST_FILTER, "status": {"$in": ["COMPLETED", "PAID"]}}).count()
+    paid_count = await Order.find({"$and": [NOT_TEST_FILTER, paid]}).count()
 
     return success_response({
         "totalRevenue": revenue_result[0]["total"] if revenue_result else 0,
@@ -106,17 +117,17 @@ async def get_orders_over_time(period: str = Query("30days")):
     start_date = datetime.now(timezone.utc) - timedelta(days=days_back)
 
     if period == "1year":
-        group_by = {"$month": "$created_at"}
+        group_by = {"$month": CREATED_EXPR}
     else:
-        group_by = {"$dayOfYear": "$created_at"}
+        group_by = {"$dayOfYear": CREATED_EXPR}
 
     pipeline = [
-        {"$match": {**NOT_TEST_FILTER, "created_at": {"$gte": start_date}}},
+        {"$match": {"$and": [NOT_TEST_FILTER, _since(start_date)]}},
         {
             "$group": {
                 "_id": group_by,
                 "count": {"$sum": 1},
-                "date": {"$first": "$created_at"},
+                "date": {"$first": CREATED_EXPR},
             }
         },
         {"$sort": {"date": 1}},
@@ -131,9 +142,9 @@ async def get_top_devices(limit: int = Query(10, ge=1, le=50)):
         {"$match": NOT_TEST_FILTER},
         {
             "$group": {
-                "_id": "$device_name",
+                "_id": {"$ifNull": ["$deviceName", "$device_name"]},
                 "count": {"$sum": 1},
-                "totalValue": {"$sum": {"$ifNull": ["$final_price", "$offered_price"]}},
+                "totalValue": {"$sum": PRICE_EXPR},
             }
         },
         {"$sort": {"count": -1}},

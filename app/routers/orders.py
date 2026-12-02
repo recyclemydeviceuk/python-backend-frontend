@@ -54,12 +54,11 @@ async def get_all_orders(
 
         # Fast path: filter, sort and page inside MongoDB so only one page of
         # orders ever crosses the network (reading all ~3k order stubs took
-        # many seconds). Date/price filters and non-date sorts use the slower
+        # many seconds). Price filters and non-date sorts use the slower
         # Python path below.
         if (
             limit is not None
             and requested_sort in {"created_at", "createdAt"}
-            and not (date_from or dateFrom or date_to or dateTo)
             and min_price is None and minPrice is None
             and max_price is None and maxPrice is None
         ):
@@ -73,6 +72,8 @@ async def get_all_orders(
                 partner=partner,
                 search=search,
                 include_test=includeTest if includeTest is not None else include_test,
+                date_from=date_from or dateFrom,
+                date_to=date_to or dateTo,
             )
             rows, total = await _query_order_page(mongo_filter, page, limit, reverse)
             return paginated_response(rows, page, limit, total)
@@ -149,6 +150,7 @@ def _enum_regex(value: str) -> str:
 def _build_mongo_order_filter(
     *, status=None, source=None, payment_status=None, grade=None, network=None,
     postage_method=None, partner=None, search=None, include_test=False,
+    date_from=None, date_to=None,
 ) -> dict:
     """Mongo equivalent of _filter_docs for the filters the list supports.
     Every field is matched under both its snake_case and camelCase key."""
@@ -181,7 +183,32 @@ def _build_mongo_order_filter(
     if search:
         cond = {"$regex": re.escape(search), "$options": "i"}
         clauses.append({"$or": [{k: cond} for fields in _SEARCH_FIELDS for k in fields]})
+    dt_from = _parse_date_dt(date_from)
+    dt_to = _parse_date_dt(date_to, end_of_day=True)
+    if dt_from is not None or dt_to is not None:
+        rng: dict = {}
+        if dt_from is not None:
+            rng["$gte"] = dt_from
+        if dt_to is not None:
+            rng["$lte"] = dt_to
+        clauses.append(either(("created_at", "createdAt"), rng))
     return {"$and": clauses} if clauses else {}
+
+
+def _parse_date_dt(value, end_of_day: bool = False):
+    """Like _parse_date_param but returns a naive-UTC datetime for Mongo."""
+    if not value:
+        return None
+    try:
+        dt = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if end_of_day and len(str(value).strip()) <= 10:
+        dt = dt.replace(hour=23, minute=59, second=59, microsecond=999999)
+    if dt.tzinfo is not None:
+        from datetime import timezone
+        dt = dt.astimezone(timezone.utc).replace(tzinfo=None)
+    return dt
 
 
 async def _query_order_page(mongo_filter: dict, page: int, limit: int, reverse: bool):
@@ -260,6 +287,54 @@ async def _fetch_latest_counter_offers(order_ids: list) -> dict:
     except Exception as e:
         logger.warning(f"Failed to fetch latest counter offers: {e}")
         return {}
+
+
+@router.get("/status-counts", summary="Order counts per status for the current filters", dependencies=[Depends(get_current_admin)])
+async def get_status_counts(
+    source: Optional[str] = None,
+    payment_status: Optional[str] = None,
+    paymentStatus: Optional[str] = None,
+    grade: Optional[str] = None,
+    network: Optional[str] = None,
+    postage_method: Optional[str] = None,
+    postageMethod: Optional[str] = None,
+    partner: Optional[str] = None,
+    date_from: Optional[str] = None,
+    dateFrom: Optional[str] = None,
+    date_to: Optional[str] = None,
+    dateTo: Optional[str] = None,
+    search: Optional[str] = None,
+    include_test: bool = False,
+    includeTest: Optional[bool] = None,
+):
+    """Counts per status for the SAME filters the list uses (except status
+    itself), so the quick-filter buttons always add up to what the list shows
+    once a status is picked. Keys are normalised like the list's status filter."""
+    try:
+        mongo_filter = _build_mongo_order_filter(
+            source=source,
+            payment_status=paymentStatus or payment_status,
+            grade=grade,
+            network=network,
+            postage_method=postageMethod or postage_method,
+            partner=partner,
+            search=search,
+            include_test=includeTest if includeTest is not None else include_test,
+            date_from=date_from or dateFrom,
+            date_to=date_to or dateTo,
+        )
+        rows = await Order.get_motor_collection().aggregate([
+            {"$match": mongo_filter},
+            {"$group": {"_id": "$status", "count": {"$sum": 1}}},
+        ]).to_list(length=None)
+        counts: dict = {}
+        for r in rows:
+            key = _clean_enum_value(r["_id"])
+            counts[key] = counts.get(key, 0) + r["count"]
+        return success_response({"counts": counts, "total": sum(counts.values())})
+    except Exception as e:
+        logger.exception(f"Failed to get order status counts: {e}")
+        raise HTTPException(status_code=500, detail="Failed to load order counts")
 
 
 @router.get("/{order_id}", summary="Get order by ID", dependencies=[Depends(get_current_admin)])
