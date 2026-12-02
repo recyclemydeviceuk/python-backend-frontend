@@ -1,4 +1,6 @@
+import asyncio
 import os
+import time
 import json
 from contextlib import asynccontextmanager
 from fastapi import FastAPI, Request, Form
@@ -670,15 +672,46 @@ async def _pricing_for_device(device_id: str, extra_filters: Optional[dict] = No
     return await Pricing.get_motor_collection().find(query).to_list(length=None)
 
 
+# The home and /sell pages both need every active device plus its best price.
+# Building that read all devices (full model validation) and every pricing row
+# on EVERY page view, which made the homepage take ~7s. Pricing changes rarely,
+# so the result is cached briefly and rebuilt from a slim projection.
+_DEVICES_CACHE_TTL = 60  # seconds; admin price edits show up within a minute
+_devices_cache: dict = {"at": 0.0, "data": None}
+_devices_cache_lock = asyncio.Lock()
+
+
 async def _get_devices_with_prices():
+    now = time.monotonic()
+    if _devices_cache["data"] is not None and now - _devices_cache["at"] < _DEVICES_CACHE_TTL:
+        return _devices_cache["data"]
+    async with _devices_cache_lock:
+        # Another request may have rebuilt it while this one waited.
+        now = time.monotonic()
+        if _devices_cache["data"] is not None and now - _devices_cache["at"] < _DEVICES_CACHE_TTL:
+            return _devices_cache["data"]
+        data = await _build_devices_with_prices()
+        _devices_cache["data"] = data
+        _devices_cache["at"] = time.monotonic()
+        return data
+
+
+async def _build_devices_with_prices():
     from app.models.device import Device
     from app.models.pricing import Pricing
     devices = await Device.find(Device.is_active == True).sort(-Device.created_at).to_list()
     # Read from the raw collection so we handle every legacy field naming
     # convention (deviceId vs device_id, gradeNew vs grade_new, etc.) that
-    # the various CSV importers wrote at different times.
+    # the various CSV importers wrote at different times. Only the price and
+    # id fields are fetched, not whole documents.
     pricing_coll = Pricing.get_motor_collection()
-    all_pricing = await pricing_coll.find({}).to_list(length=None)
+    price_fields = {
+        "deviceId": 1, "device_id": 1,
+        "gradeNew": 1, "grade_new": 1,
+        "gradeGood": 1, "grade_good": 1,
+        "gradeBroken": 1, "grade_broken": 1,
+    }
+    all_pricing = await pricing_coll.find({}, price_fields).to_list(length=None)
     max_prices: dict = {}
     for p in all_pricing:
         raw_did = p.get("deviceId") or p.get("device_id")
