@@ -52,6 +52,31 @@ async def get_all_orders(
         requested_sort = sortBy or sort_by or "createdAt"
         reverse = (sortOrder or sort_order) == "desc"
 
+        # Fast path: filter, sort and page inside MongoDB so only one page of
+        # orders ever crosses the network (reading all ~3k order stubs took
+        # many seconds). Date/price filters and non-date sorts use the slower
+        # Python path below.
+        if (
+            limit is not None
+            and requested_sort in {"created_at", "createdAt"}
+            and not (date_from or dateFrom or date_to or dateTo)
+            and min_price is None and minPrice is None
+            and max_price is None and maxPrice is None
+        ):
+            mongo_filter = _build_mongo_order_filter(
+                status=status,
+                source=source,
+                payment_status=paymentStatus or payment_status,
+                grade=grade,
+                network=network,
+                postage_method=postageMethod or postage_method,
+                partner=partner,
+                search=search,
+                include_test=includeTest if includeTest is not None else include_test,
+            )
+            rows, total = await _query_order_page(mongo_filter, page, limit, reverse)
+            return paginated_response(rows, page, limit, total)
+
         # Filter + sort on a slim projection, then load full documents only
         # for the rows we return. Loading every full order (and every counter
         # offer) on each request ran the Render instance out of memory, and
@@ -107,6 +132,74 @@ _STUB_FIELDS = (
 
 # How many full order documents to hold in memory at once while serializing.
 _FULL_DOC_BATCH = 200
+
+
+_PREFIX = r"(?:[A-Za-z]+\.)?"
+
+
+def _enum_regex(value: str) -> str:
+    """Mongo regex matching _clean_enum_value(stored) == _clean_enum_value(value):
+    optional 'OrderStatus.' style prefix, case-insensitive, space == underscore."""
+    import re
+    cleaned = _clean_enum_value(value)
+    body = "".join("[ _]" if ch == "_" else re.escape(ch) for ch in cleaned)
+    return rf"^\s*{_PREFIX}\s*{body}\s*$"
+
+
+def _build_mongo_order_filter(
+    *, status=None, source=None, payment_status=None, grade=None, network=None,
+    postage_method=None, partner=None, search=None, include_test=False,
+) -> dict:
+    """Mongo equivalent of _filter_docs for the filters the list supports.
+    Every field is matched under both its snake_case and camelCase key."""
+    import re
+    clauses: list = []
+
+    def either(keys: tuple, cond) -> dict:
+        return {"$or": [{k: cond} for k in keys]}
+
+    if not include_test:
+        clauses.append({"is_test": {"$ne": True}})
+        clauses.append({"isTest": {"$ne": True}})
+    for value, keys in (
+        (status, ("status",)),
+        (source, ("source",)),
+        (payment_status, ("payment_status", "paymentStatus")),
+        (grade, ("device_grade", "deviceGrade")),
+    ):
+        if value:
+            clauses.append(either(keys, {"$regex": _enum_regex(value), "$options": "i"}))
+    for value, keys in (
+        (network, ("network",)),
+        (postage_method, ("postage_method", "postageMethod")),
+        (partner, ("partner_name", "partnerName")),
+    ):
+        if value:
+            clauses.append(either(keys, {
+                "$regex": rf"^\s*{re.escape(value.strip())}\s*$", "$options": "i",
+            }))
+    if search:
+        cond = {"$regex": re.escape(search), "$options": "i"}
+        clauses.append({"$or": [{k: cond} for fields in _SEARCH_FIELDS for k in fields]})
+    return {"$and": clauses} if clauses else {}
+
+
+async def _query_order_page(mongo_filter: dict, page: int, limit: int, reverse: bool):
+    """Return (serialized rows, total) for one page, sorted by created date."""
+    collection = Order.get_motor_collection()
+    direction = -1 if reverse else 1
+    total = await collection.count_documents(mongo_filter)
+    pipeline = [
+        {"$match": mongo_filter},
+        {"$addFields": {"_sort_ts": {"$ifNull": ["$created_at", "$createdAt"]}}},
+        {"$sort": {"_sort_ts": direction, "_id": direction}},
+        {"$skip": (page - 1) * limit},
+        {"$limit": limit},
+        {"$project": {"_sort_ts": 0}},
+    ]
+    docs = await collection.aggregate(pipeline, allowDiskUse=True).to_list(length=limit)
+    offers = await _fetch_latest_counter_offers([str(d["_id"]) for d in docs])
+    return [_serialize_raw(d, offers.get(str(d["_id"]))) for d in docs], total
 
 
 async def _load_filtered_order_stubs(extra_fields: tuple = (), **filters) -> list:
