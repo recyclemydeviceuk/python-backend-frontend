@@ -515,6 +515,8 @@ async def lifespan(app: FastAPI):
     await _seed_device_conditions()
     await _seed_ip_whitelist()
     await _migrate_pricing_hierarchy()
+    # Warm the home/sell device list so the first visitor isn't the one waiting.
+    asyncio.create_task(_refresh_devices_cache_quietly())
     yield
     await close_db()
     logger.info("Server shut down gracefully.")
@@ -681,19 +683,32 @@ _devices_cache: dict = {"at": 0.0, "data": None}
 _devices_cache_lock = asyncio.Lock()
 
 
-async def _get_devices_with_prices():
-    now = time.monotonic()
-    if _devices_cache["data"] is not None and now - _devices_cache["at"] < _DEVICES_CACHE_TTL:
-        return _devices_cache["data"]
+async def _refresh_devices_cache():
     async with _devices_cache_lock:
-        # Another request may have rebuilt it while this one waited.
-        now = time.monotonic()
-        if _devices_cache["data"] is not None and now - _devices_cache["at"] < _DEVICES_CACHE_TTL:
+        # Another task may have refreshed it while this one waited.
+        if _devices_cache["data"] is not None and time.monotonic() - _devices_cache["at"] < _DEVICES_CACHE_TTL:
             return _devices_cache["data"]
         data = await _build_devices_with_prices()
         _devices_cache["data"] = data
         _devices_cache["at"] = time.monotonic()
         return data
+
+
+async def _refresh_devices_cache_quietly():
+    try:
+        await _refresh_devices_cache()
+    except Exception as e:  # keep serving the stale copy
+        logger.warning(f"Background device cache refresh failed: {e}")
+
+
+async def _get_devices_with_prices():
+    # Stale-while-revalidate: once warm, visitors never wait for a rebuild.
+    # An expired copy is served immediately and refreshed in the background.
+    if _devices_cache["data"] is not None:
+        if time.monotonic() - _devices_cache["at"] >= _DEVICES_CACHE_TTL and not _devices_cache_lock.locked():
+            asyncio.create_task(_refresh_devices_cache_quietly())
+        return _devices_cache["data"]
+    return await _refresh_devices_cache()
 
 
 async def _build_devices_with_prices():
